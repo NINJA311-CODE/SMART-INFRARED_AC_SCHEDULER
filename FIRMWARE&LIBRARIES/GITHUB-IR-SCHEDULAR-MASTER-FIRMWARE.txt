@@ -6,7 +6,7 @@
    -----------------------------------------------------------------------------
    WORKS FULLY OFFLINE. WiFi/web is optional and can be switched off.
      * DS3231 keeps time with no internet (coin-cell backup).
-     * Daily schedule, 35 C emergency, and the one-time dated event all run in
+     * Daily schedule, 40 C emergency, and the one-time dated event all run in
        the main loop regardless of connectivity.
      * NEW: set the one-time event AND the clock from the device buttons + OLED,
        so you never need a phone. (Web page still offers a date picker too.)
@@ -16,6 +16,16 @@
 
    BUTTON MAP IN MENUS:  Left/Right = move field · Up/Down = change value
                          OK = save & exit · Back = up one level
+
+   v1.4: IR learning captures 15 mode+fan-speed combos instead of separate
+         mode and fan slots. The remote sends FULL-STATE frames, so a frame
+         learned as "fan speed" also carries whatever mode was active when
+         it was captured. Learning order: Power ON, Power OFF, temps
+         17-30C, then each of AUTO, COOL, DRY, HEAT, FAN paired with LOW,
+         MEDIUM and HIGH fan (AUTO LOW .. FAN HIGH, 15 captures). Changing
+         mode or fan speed replays the learned combo for the resulting
+         (mode, fan) pair, keeping the other setting intact. MQTT commands
+         and status keep the v1.3 "acMode"/"fanSpeed" contract unchanged.
 
    BUILD SWITCHES are just below.
    ============================================================================= */
@@ -29,7 +39,7 @@
 // landed. __DATE__/__TIME__ below is always accurate automatically (set
 // by the compiler at build time) and needs no manual upkeep, so it's
 // shown alongside this rather than instead of it.
-#define FW_VERSION "1.1"
+#define FW_VERSION "1.4"
 
 
 /* ------------------------------ WIFI CONFIG -------------------------------- */
@@ -37,14 +47,22 @@
 // via its own config portal, and remembers them in its own flash storage.
 #define AP_SSID         "SmartClimate"      // WiFiManager config-portal AP name
 #define AP_PASS         "123456789"        // AP password to enter that portal
-#define WIFI_PORTAL_TIMEOUT_S 180            // give up waiting for setup after 3 min, keep retrying later
+// Kept short deliberately: this only bounds the boot-time portal window
+// when nobody's actively configuring anything - the device is meant to be
+// offline-first (buttons/schedule/emergency logic all gated behind
+// setupWiFi() returning), so a long wait here means a long wait before any
+// of that works with no WiFi around. Real, deliberate WiFi setup should
+// use the on-demand "Configure Home WiFi?" action in the Network Info menu
+// instead, which opens the portal with no time pressure at all.
+#define WIFI_PORTAL_TIMEOUT_S 30
 #define ENABLE_NTP      1
 #define NTP_GMT_OFFSET  (3 * 3600)        // Dammam / KSA = UTC+3
 #define NTP_DST_OFFSET  0
 
 /* ------------------------------ MQTT CONFIG --------------------------------
-   Only a username was supplied, no password - HiveMQ Cloud requires both.
-   Fill in MQTT_PASS from your HiveMQ console before this will authenticate.
+   Primary AC-control broker. MQTT_USER/MQTT_PASS must match a username and
+   password that actually exists on this broker, or the connection is
+   refused with an authentication error.
    ---------------------------------------------------------------------------- */
 #define MQTT_HOST        "YOUR_MQTT_CLUSTER_URL"
 #define MQTT_PORT        8883
@@ -87,7 +105,7 @@
    documented here so future-you (or anyone reading this file) knows it
    was a choice, not an oversight.
    ---------------------------------------------------------------------------- */
-#define ENABLE_OTA             // enabled - TLS client now matches HiveMQ Cloud's requirements
+#define ENABLE_OTA             // enabled - TLS client now matches the broker's requirements
 #define OTA_MQTT_HOST    "YOUR_OTA_MQTT_BROKER_URL"
 #define OTA_MQTT_PORT    8883
 #define OTA_MQTT_USER    "YOUR_OTA_MQTT_BROKER_USERNAME"
@@ -203,6 +221,11 @@ Preferences prefs;
   String  ipStr = "";
   bool    wifiConnected = false;
   bool    apMode = false;
+  // True only when the user explicitly pressed "OFFLINE MODE" on the config
+  // portal (WiFiManager's own Exit button) - distinct from apMode being
+  // false because nothing has been attempted yet, or from a portal timeout
+  // with nobody there. Used to pick the right OLED message.
+  bool    offlineModeChosen = false;
 #endif
 
 
@@ -244,6 +267,38 @@ const uint16_t RAW_SET_PLACEHOLDER[] = { 9000, 4500, 560, 1690, 560, 1690, 560, 
 struct LearnedCode { uint8_t data[MAX_RAW_LEN]; uint16_t len = 0; bool learned = false; };
 LearnedCode learnedOn, learnedOff;
 LearnedCode learnedTemp[TEMP_COUNT];   // index 0 = 17C, index 13 = 30C
+
+// --- AC mode + fan-speed combo slots (v1.4) --------------------------------
+// The AC remote sends a FULL-STATE frame on every button press: a frame
+// captured while only "fan speed" was changed also carries whatever mode was
+// active on the remote at that moment. Learning modes and fan speeds in
+// separate slots therefore made a fan change snap the unit back to the mode
+// it was captured in. Fix: learn every (mode, fan speed) pair as its own raw
+// frame, exactly like the temperature slots above. Keys are ir_<mode>_<speed>
+// (longest is 12 chars, under the 15-char NVS key limit). The array order
+// here is also the order the Register wizard walks through.
+#define AC_MODE_COUNT 5
+enum AcMode { ACM_AUTO = 0, ACM_COOL, ACM_DRY, ACM_HEAT, ACM_FAN };
+const char* const AC_MODE_NAMES[AC_MODE_COUNT]  = { "auto", "cool", "dry", "heat", "fan" };   // MQTT / JSON values
+const char* const AC_MODE_LABELS[AC_MODE_COUNT] = { "AUTO", "COOL", "DRY", "HEAT", "FAN" };   // OLED labels
+
+#define FAN_SPEED_COUNT 3
+enum FanSpeed { FAN_LOW = 0, FAN_MED, FAN_HIGH };
+const char* const FAN_SPEED_NAMES[FAN_SPEED_COUNT]  = { "low", "medium", "high" };   // MQTT / JSON values
+const char* const FAN_SPEED_LABELS[FAN_SPEED_COUNT] = { "LOW", "MEDIUM", "HIGH" };   // OLED labels
+
+#define COMBO_COUNT (AC_MODE_COUNT * FAN_SPEED_COUNT)
+const char* const COMBO_KEYS[AC_MODE_COUNT][FAN_SPEED_COUNT] = {
+  { "ir_auto_low", "ir_auto_med",  "ir_auto_high" },
+  { "ir_cool_low", "ir_cool_med",  "ir_cool_high" },
+  { "ir_dry_low",  "ir_dry_med",   "ir_dry_high"  },
+  { "ir_heat_low", "ir_heat_med",  "ir_heat_high" },
+  { "ir_fan_low",  "ir_fan_med",   "ir_fan_high"  },
+};
+LearnedCode learnedCombo[AC_MODE_COUNT][FAN_SPEED_COUNT];
+
+// Wizard total: ON + OFF + 14 temps + 15 mode+fan combos = 31 captures.
+#define REG_TOTAL_STEPS (2 + TEMP_COUNT + COMBO_COUNT)
 
 // -----------------------------------------------------------------------
 // LearnedCode persistence - EXPLICIT field-by-field, NOT a raw struct blob.
@@ -323,6 +378,9 @@ void loadAllLearnedCodes() {
     snprintf(key, sizeof(key), "ir_t%d", TEMP_MIN + i);
     loadLearnedCode(key, learnedTemp[i]);
   }
+  for (uint8_t m = 0; m < AC_MODE_COUNT; m++)
+    for (uint8_t f = 0; f < FAN_SPEED_COUNT; f++)
+      loadLearnedCode(COMBO_KEYS[m][f], learnedCombo[m][f]);
 }
 uint32_t lastIRSendMs = 0;   // lets the async learn-wizard reject our own transmissions
 void sendLearnedOrFallback(LearnedCode &c, const uint16_t* fallback, uint16_t fallbackLen) {
@@ -360,9 +418,12 @@ Screen currentScreen = SCREEN_DASHBOARD;
 uint8_t menuIndex = 0;
 
 // "Register new AC" wizard - one step per capture, walked with OK/Left/Right.
-enum RegStep { REG_INTRO, REG_CAP_ON, REG_CAP_OFF, REG_CAP_TEMP, REG_DONE };
+// Order: ON -> OFF -> TEMP[17..30] -> MODE+FAN[AUTO..FAN, LOW..HIGH] -> DONE.
+enum RegStep { REG_INTRO, REG_CAP_ON, REG_CAP_OFF, REG_CAP_TEMP, REG_CAP_COMBO, REG_DONE };
 uint8_t regStep = REG_INTRO;
 uint8_t regTempIndex = 0;   // which of the 14 temps (0=17C .. 13=30C) while regStep==REG_CAP_TEMP
+uint8_t regModeIndex = 0;   // which AC mode (0=AUTO .. 4=FAN) while regStep==REG_CAP_COMBO
+uint8_t regFanIndex  = 0;   // which fan speed (0=LOW .. 2=HIGH) while regStep==REG_CAP_COMBO
 // REGP_TESTFIRE: after a successful capture, offers to immediately fire the
 // just-learned code at the real indoor unit before moving on - catches a
 // bad/garbled capture right away instead of only discovering it days later
@@ -404,6 +465,8 @@ uint8_t scField = SC_YEAR;
 
 bool    acOn      = false;
 uint8_t acSetTemp = 22;
+uint8_t acMode    = ACM_AUTO;   // last AC mode commanded (AUTO/COOL/DRY/HEAT/FAN)
+uint8_t fanSpeed  = FAN_MED;    // last fan speed commanded (LOW/MEDIUM/HIGH)
 float   roomTempC = 0.0, roomHum = 0.0;
 bool    dhtValid  = false;
 bool    emergencyActive = false;
@@ -525,6 +588,28 @@ void loadSettings() {
   prefs.end();
 }
 
+// -----------------------------------------------------------------------
+// "Configure Home WiFi?" boot flag. Selecting that Network Info action
+// sets this in NVS and reboots; setupWiFi() checks it once at the next
+// boot to decide whether to force WiFiManager's config portal open (even
+// though valid saved credentials already exist) versus the normal silent
+// autoConnect(). It's cleared the moment it's read, so the portal only
+// force-opens for that one boot the user actually asked for - never on
+// every reboot afterward.
+// -----------------------------------------------------------------------
+void requestWifiConfigOnNextBoot() {
+  prefs.begin("climate", false);
+  prefs.putBool("wifiCfgReq", true);
+  prefs.end();
+}
+bool consumeWifiConfigRequest() {
+  prefs.begin("climate", false);   // read-write: we clear it immediately below
+  bool req = prefs.getBool("wifiCfgReq", false);
+  if (req) prefs.putBool("wifiCfgReq", false);
+  prefs.end();
+  return req;
+}
+
 uint8_t daysInMonth(uint8_t m, uint16_t y) {
   const uint8_t d[] = {31,28,31,30,31,30,31,31,30,31,30,31};
   if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) return 29;
@@ -574,6 +659,51 @@ void applyACTemp(uint8_t t) {
 }
 void acPowerOn(uint8_t t) { sendLearnedOrFallback(learnedOn, RAW_AC_ON, ARRLEN(RAW_AC_ON)); delay(50); applyACTemp(t); }
 void acPowerOff() { sendLearnedOrFallback(learnedOff, RAW_AC_OFF, ARRLEN(RAW_AC_OFF)); acOn = false; }
+
+// Safe name/label lookups for the MQTT/JSON and OLED layers.
+const char* acModeName(uint8_t m)   { return (m < AC_MODE_COUNT) ? AC_MODE_NAMES[m] : AC_MODE_NAMES[ACM_AUTO]; }
+const char* fanSpeedName(uint8_t f) { return (f < FAN_SPEED_COUNT) ? FAN_SPEED_NAMES[f] : FAN_SPEED_NAMES[FAN_MED]; }
+
+// Case-insensitive comparison, ignoring leading/trailing spaces, so the
+// webapp may send "COOL", "cool" or " Cool " and all resolve identically.
+bool ciEqualsTrimmed(const char* a, const char* b) {
+  if (a == nullptr || b == nullptr) return false;
+  while (*a == ' ' || *a == '\t') a++;
+  while (*a && *b) {
+    char ca = *a, cb = *b;
+    if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+    if (ca != cb) return false;
+    a++; b++;
+  }
+  while (*a == ' ' || *a == '\t') a++;
+  return *a == '\0' && *b == '\0';
+}
+int8_t parseAcMode(const char* s) {
+  for (uint8_t i = 0; i < AC_MODE_COUNT; i++) if (ciEqualsTrimmed(s, AC_MODE_NAMES[i])) return (int8_t)i;
+  return -1;
+}
+int8_t parseFanSpeed(const char* s) {
+  for (uint8_t i = 0; i < FAN_SPEED_COUNT; i++) if (ciEqualsTrimmed(s, FAN_SPEED_NAMES[i])) return (int8_t)i;
+  if (ciEqualsTrimmed(s, "med") || ciEqualsTrimmed(s, "mid")) return (int8_t)FAN_MED;
+  return -1;
+}
+
+// Mode / fan-speed changes behave like temperature changes: if the AC is
+// currently off, power it on first; then fire the learned raw frame for the
+// resulting (mode, fan speed) pair (or the shared placeholder if that pair
+// was never learned). Changing only the mode keeps the current fan speed,
+// and changing only the fan speed keeps the current mode, so the full-state
+// IR frame always matches what the webapp displays. State is updated even
+// when the pair is only a placeholder, so the webapp still reflects what
+// the user selected.
+void applyModeFan(uint8_t m, uint8_t f) {
+  if (m >= AC_MODE_COUNT || f >= FAN_SPEED_COUNT) return;
+  if (!acOn) { acPowerOn(acSetTemp); delay(40); }
+  acMode = m;
+  fanSpeed = f;
+  sendLearnedOrFallback(learnedCombo[m][f], RAW_SET_PLACEHOLDER, ARRLEN(RAW_SET_PLACEHOLDER));
+}
 
 void updateDemoIndicators() {
   digitalWrite(LED_RED,    acOn ? HIGH : LOW);
@@ -725,6 +855,9 @@ LearnedCode* regSlotForStep(uint8_t step, const char** key) {
       snprintf(keyBuf, sizeof(keyBuf), "ir_t%d", TEMP_MIN + regTempIndex);
       *key = keyBuf;
       return &learnedTemp[regTempIndex];
+    case REG_CAP_COMBO:
+      *key = COMBO_KEYS[regModeIndex][regFanIndex];
+      return &learnedCombo[regModeIndex][regFanIndex];
     default: *key = nullptr; return nullptr;
   }
 }
@@ -781,54 +914,121 @@ void serviceIRCapture() {
   if (millis() - regListenStart >= IR_CAPTURE_TIMEOUT_MS) regFinishCapture(false);
 }
 const char* regCapLabel(uint8_t step) {
-  static char buf[16];
+  static char buf[24];
   switch (step) {
     case REG_CAP_ON:  return "AC POWER ON";
     case REG_CAP_OFF: return "AC POWER OFF";
     case REG_CAP_TEMP: snprintf(buf, sizeof(buf), "SET TO %dC", TEMP_MIN + regTempIndex); return buf;
+    case REG_CAP_COMBO: snprintf(buf, sizeof(buf), "MODE %s FAN %s", AC_MODE_LABELS[regModeIndex], FAN_SPEED_LABELS[regFanIndex]); return buf;
     default: return "";
   }
 }
 
+/* -----------------------------------------------------------------------
+   OFFLINE REMOTE - full manual control with no phone and no network.
+   The 6 buttons split into two groups whose meaning never changes:
+     OK          = power ON / OFF toggle
+     Left/Right  = scroll the pages
+     Back        = exit to the menu
+     Up / Down   = adjust the value ON THE CURRENT PAGE:
+                     page 1 -> target temperature
+                     page 2 -> AC mode (AUTO/COOL/DRY/HEAT/FAN)
+                     page 3 -> fan speed (LOW/MEDIUM/HIGH)
+   Nothing is duplicated (LEFT and RIGHT used to both just turn the AC on,
+   and OK could only switch it off). Mode and fan changes go through
+   applyModeFan() exactly like the webpage and MQTT paths, so one full-state
+   IR frame is sent for the resulting pair, and the AC is powered on first
+   if it was off - same rule every other interface follows.
+   ----------------------------------------------------------------------- */
+uint8_t remotePage = 0;
+const uint8_t REMOTE_PAGE_COUNT = 3;
+
 void handleOfflineRemote() {
   if (pressed(B_BACK)) { currentScreen = SCREEN_MENU; beep(20); return; }
 
-  if (pressed(B_OK)) {                        // OK = turn AC off
+  // L/R scroll the pages (wrapping, so either button always does something).
+  if (pressed(B_RIGHT)) { remotePage = (remotePage + 1) % REMOTE_PAGE_COUNT; beep(10); }
+  if (pressed(B_LEFT))  { remotePage = (remotePage + REMOTE_PAGE_COUNT - 1) % REMOTE_PAGE_COUNT; beep(10); }
+
+  if (pressed(B_OK)) {                        // OK = power ON/OFF toggle
     manualOverride = true; emergencyActive = false;
-    acPowerOff();
+    if (acOn) acPowerOff(); else acPowerOn(acSetTemp);
     beep(30);
+    return;                                   // one press = one action, never also adjust the page value
   }
-  else if (pressed(B_UP)) {                   // UP = increase target temp
-    manualOverride = true; emergencyActive = false;
-    if (acSetTemp < TEMP_MAX) acSetTemp++;
+
+  int8_t d = 0;
+  if (pressed(B_UP))   d =  1;
+  if (pressed(B_DOWN)) d = -1;
+  if (d == 0) return;
+
+  manualOverride = true; emergencyActive = false;
+  if (remotePage == 0) {                      // page 1: target temperature
+    acSetTemp = (uint8_t)constrain((int)acSetTemp + d, TEMP_MIN, TEMP_MAX);
     if (acOn) applyACTemp(acSetTemp);          // AC already running - push the new setpoint now
-    beep(10);
+  } else if (remotePage == 1) {               // page 2: AC mode, wrapping
+    uint8_t m = (uint8_t)((acMode + AC_MODE_COUNT + d) % AC_MODE_COUNT);
+    applyModeFan(m, fanSpeed);
+  } else {                                    // page 3: fan speed, wrapping
+    uint8_t f = (uint8_t)((fanSpeed + FAN_SPEED_COUNT + d) % FAN_SPEED_COUNT);
+    applyModeFan(acMode, f);
   }
-  else if (pressed(B_DOWN)) {                 // DOWN = decrease target temp
-    manualOverride = true; emergencyActive = false;
-    if (acSetTemp > TEMP_MIN) acSetTemp--;
-    if (acOn) applyACTemp(acSetTemp);
-    beep(10);
-  }
-  else if (pressed(B_RIGHT) || pressed(B_LEFT)) {   // either RIGHT or LEFT = turn AC on
-    manualOverride = true; emergencyActive = false;
-    acPowerOn(acSetTemp);
-    beep(30);
-  }
+  beep(10);
 }
+
+// Simple two-step confirm so a stray OK press on the Network Info screen
+// can't accidentally trigger a reboot - the action is destructive enough
+// (interrupts whatever the device is doing to reconfigure WiFi) to deserve
+// an explicit "are you sure" rather than firing on the first press.
+bool netInfoConfirmingWifiCfg = false;
+
+// Network Info now has 2 pages (status/mode on page 1, IP address / AP
+// details on page 2 - each gets its own clear screen instead of being
+// crammed onto one, which is what made the IP address hard to read).
+// Up/Down page between them, same convention as the Register wizard's
+// intro pages.
+uint8_t netInfoPage = 0;
+const uint8_t NETINFO_PAGE_COUNT = 2;
 
 void handleNetInfo() {
-  if (pressed(B_BACK) || pressed(B_OK)) { currentScreen = SCREEN_MENU; beep(20); }
+  if (netInfoConfirmingWifiCfg) {
+    if (pressed(B_OK)) {
+      requestWifiConfigOnNextBoot();
+      beep(200);
+      // Preferences.end() doesn't guarantee the underlying NVS write has
+      // fully committed to flash before returning - restarting immediately
+      // risked the flag not actually being there to read on the next boot.
+      // A brief delay here gives it time to genuinely land before the
+      // restart, at negligible cost (this is a deliberate, rare action).
+      delay(300);
+      ESP.restart();
+    }
+    else if (pressed(B_BACK) || pressed(B_LEFT)) { netInfoConfirmingWifiCfg = false; beep(20); }
+    return;
+  }
+
+  if (pressed(B_BACK)) { currentScreen = SCREEN_MENU; beep(20); return; }
+#ifdef ENABLE_WIFI
+  if (pressed(B_OK)) { netInfoConfirmingWifiCfg = true; beep(20); return; }
+  if (pressed(B_UP))   { if (netInfoPage > 0) netInfoPage--; beep(10); }
+  if (pressed(B_DOWN)) { if (netInfoPage + 1 < NETINFO_PAGE_COUNT) netInfoPage++; beep(10); }
+#endif
 }
 
-// Step through: ON -> OFF -> TEMP[0..13] -> DONE. Advancing/retreating
-// inside the temp range just moves regTempIndex; it only changes regStep
-// once you fall off either end of that range.
+// Step through: ON -> OFF -> TEMP[0..13] -> COMBO[mode 0..4][fan 0..2] -> DONE.
+// Each mode walks its 3 fan speeds (AUTO LOW/MED/HIGH, COOL LOW/MED/HIGH, ...).
+// Advancing/retreating inside each range just moves that range's index; it
+// only changes regStep once you fall off either end of that range.
 void regGoNext() {
   if (regStep == REG_CAP_ON)        regStep = REG_CAP_OFF;
   else if (regStep == REG_CAP_OFF)  { regStep = REG_CAP_TEMP; regTempIndex = 0; }
   else if (regStep == REG_CAP_TEMP) {
     if (regTempIndex + 1 < TEMP_COUNT) regTempIndex++;
+    else { regStep = REG_CAP_COMBO; regModeIndex = 0; regFanIndex = 0; }
+  }
+  else if (regStep == REG_CAP_COMBO) {
+    if (regFanIndex + 1 < FAN_SPEED_COUNT) regFanIndex++;
+    else if (regModeIndex + 1 < AC_MODE_COUNT) { regModeIndex++; regFanIndex = 0; }
     else regStep = REG_DONE;
   }
   regPhase = REGP_INSTRUCT;
@@ -838,6 +1038,11 @@ void regGoPrev() {
   else if (regStep == REG_CAP_TEMP) {
     if (regTempIndex > 0) regTempIndex--;
     else regStep = REG_CAP_OFF;
+  }
+  else if (regStep == REG_CAP_COMBO) {
+    if (regFanIndex > 0) regFanIndex--;
+    else if (regModeIndex > 0) { regModeIndex--; regFanIndex = FAN_SPEED_COUNT - 1; }
+    else { regStep = REG_CAP_TEMP; regTempIndex = TEMP_COUNT - 1; }
   }
   regPhase = REGP_INSTRUCT;
 }
@@ -853,7 +1058,7 @@ void handleRegister() {
   if (pressed(B_BACK)) { currentScreen = SCREEN_MENU; beep(20); return; }
 
   if (regStep == REG_INTRO) {
-    const uint8_t INTRO_PAGE_COUNT = 4;   // must match drawRegister()'s introPages array
+    const uint8_t INTRO_PAGE_COUNT = 6;   // must match drawRegister()'s introPages array
     if (pressed(B_OK)) { regStep = REG_CAP_ON; regPhase = REGP_INSTRUCT; regIntroPage = 0; beep(20); }
     else if (pressed(B_UP))   { if (regIntroPage > 0) regIntroPage--; beep(10); }
     else if (pressed(B_DOWN)) { if (regIntroPage + 1 < INTRO_PAGE_COUNT) regIntroPage++; beep(10); }
@@ -890,9 +1095,9 @@ void handleRegister() {
   }
   else if (regPhase == REGP_TESTFIRE) {
     if (pressed(B_OK)) {
-      // Fire exactly the code slot that was just captured, at its real
-      // temperature target (falls back to the placeholder table for
-      // anything not yet learned - harmless, same as normal operation).
+      // Fire exactly the code slot that was just captured (ON, OFF, temp,
+      // or a mode+fan combo); anything not yet learned falls back to the
+      // placeholder table - harmless, same as normal operation.
       const char* key = nullptr;
       LearnedCode* c = regSlotForStep(regStep, &key);
       if (c != nullptr) {
@@ -926,13 +1131,13 @@ void handleMenu() {
   if (pressed(B_OK)) {
     beep(20);
     switch (menuIndex) {
-      case 0: manualOverride = true; emergencyActive = false; currentScreen = SCREEN_REMOTE; break;
+      case 0: manualOverride = true; emergencyActive = false; remotePage = 0; currentScreen = SCREEN_REMOTE; break;
       case 1: editField = F_START_H; currentScreen = SCREEN_EDIT; break;
       case 2: evField = EV_MONTH; currentScreen = SCREEN_EVENT; break;
       case 3: { DateTime n = rtc.now(); clk.year=n.year(); clk.month=n.month(); clk.day=n.day();
                 clk.hour=n.hour(); clk.minute=n.minute(); scField=SC_YEAR; currentScreen=SCREEN_SETCLOCK; } break;
-      case 4: currentScreen = SCREEN_NETINFO; break;
-      case 5: regStep = REG_INTRO; regPhase = REGP_INSTRUCT; regTempIndex = 0; regIntroPage = 0; currentScreen = SCREEN_REGISTER; break;
+      case 4: netInfoConfirmingWifiCfg = false; netInfoPage = 0; currentScreen = SCREEN_NETINFO; break;
+      case 5: regStep = REG_INTRO; regPhase = REGP_INSTRUCT; regTempIndex = 0; regModeIndex = 0; regFanIndex = 0; regIntroPage = 0; currentScreen = SCREEN_REGISTER; break;
       case 6: currentScreen = SCREEN_DASHBOARD; break;
     }
   }
@@ -1092,35 +1297,129 @@ void drawMenu() {
 }
 
 void drawOfflineRemote() {
-  display.setCursor(0, 18); display.print(F("OFFLINE REMOTE"));
+  // 3 pages, one clear job each: page 1 = status + temperature, page 2 =
+  // AC mode, page 3 = fan speed. Up/Down always acts on the value shown on
+  // the current page; OK (power) and L/R (scroll) never change meaning.
+  // The page number sits on the header line so it can never collide with
+  // the WiFi marker in the top-right corner of the bar above.
   char l[24];
-  snprintf(l, sizeof(l), "AC: %s", acOn ? "ON" : "OFF");
-  display.setCursor(0, 30); display.print(l);
-  snprintf(l, sizeof(l), "Temp: %2d C", acSetTemp);
-  display.setCursor(0, 40); display.print(l);
-  display.setCursor(0, 52); display.print(F("OK=Off  Up/Dn=Temp"));
-  display.setCursor(0, 62); display.print(F("L/R=On  Back=Exit"));
+  char pg[8];
+  snprintf(pg, sizeof(pg), "%d/%d", remotePage + 1, REMOTE_PAGE_COUNT);
+  display.setCursor(110, 16); display.print(pg);
+
+  const char* modeLbl = (acMode   < AC_MODE_COUNT)   ? AC_MODE_LABELS[acMode]     : AC_MODE_LABELS[ACM_AUTO];
+  const char* fanLbl  = (fanSpeed < FAN_SPEED_COUNT) ? FAN_SPEED_LABELS[fanSpeed] : FAN_SPEED_LABELS[FAN_MED];
+
+  if (remotePage == 0) {
+    // Page 1: what the AC is doing right now, plus temperature control.
+    display.setCursor(0, 16); display.print(F("OFFLINE REMOTE"));
+    display.setCursor(0, 24);
+    snprintf(l, sizeof(l), "Power: %s  Set: %2dC", acOn ? "ON" : "OFF", acSetTemp);
+    display.print(l);
+    display.setCursor(0, 32); snprintf(l, sizeof(l), "Mode: %s", modeLbl); display.print(l);
+    display.setCursor(0, 40); snprintf(l, sizeof(l), "Fan: %s", fanLbl); display.print(l);
+    display.setCursor(0, 48); display.print(F("Up/Dn=Temp  L/R=Page"));
+    display.setCursor(0, 56); display.print(F("OK=Power  Back=Exit"));
+  } else if (remotePage == 1) {
+    // Page 2: all 5 modes at a glance, '>' marking the active one - two per
+    // row so the whole list fits without any inner scrolling.
+    display.setCursor(0, 16); display.print(F("AC MODE"));
+    display.setCursor(0, 24); snprintf(l, sizeof(l), "Mode: %s", modeLbl); display.print(l);
+    display.setCursor(0, 32);
+    snprintf(l, sizeof(l), "%c%-6s%c%s",
+             acMode == ACM_AUTO ? '>' : ' ', AC_MODE_LABELS[ACM_AUTO],
+             acMode == ACM_COOL ? '>' : ' ', AC_MODE_LABELS[ACM_COOL]);
+    display.print(l);
+    display.setCursor(0, 40);
+    snprintf(l, sizeof(l), "%c%-6s%c%s",
+             acMode == ACM_DRY  ? '>' : ' ', AC_MODE_LABELS[ACM_DRY],
+             acMode == ACM_HEAT ? '>' : ' ', AC_MODE_LABELS[ACM_HEAT]);
+    display.print(l);
+    display.setCursor(0, 48);
+    snprintf(l, sizeof(l), "%c%s", acMode == ACM_FAN ? '>' : ' ', AC_MODE_LABELS[ACM_FAN]);
+    display.print(l);
+    display.setCursor(0, 56); display.print(F("Up/Dn=Mode  L/R=Page"));
+  } else {
+    // Page 3: fan speed, one option per line so the marker is unmistakable.
+    display.setCursor(0, 16); display.print(F("FAN SPEED"));
+    display.setCursor(0, 24); snprintf(l, sizeof(l), "Fan: %s", fanLbl); display.print(l);
+    display.setCursor(0, 32);
+    snprintf(l, sizeof(l), "%c%s", fanSpeed == FAN_LOW  ? '>' : ' ', FAN_SPEED_LABELS[FAN_LOW]);
+    display.print(l);
+    display.setCursor(0, 40);
+    snprintf(l, sizeof(l), "%c%s", fanSpeed == FAN_MED  ? '>' : ' ', FAN_SPEED_LABELS[FAN_MED]);
+    display.print(l);
+    display.setCursor(0, 48);
+    snprintf(l, sizeof(l), "%c%s", fanSpeed == FAN_HIGH ? '>' : ' ', FAN_SPEED_LABELS[FAN_HIGH]);
+    display.print(l);
+    display.setCursor(0, 56); display.print(F("Up/Dn=Fan  L/R=Page"));
+  }
 }
 
 void drawNetInfo() {
-  display.setCursor(0, 18); display.print(F("NETWORK INFO"));
 #ifdef ENABLE_WIFI
-  if (!wifiConnected) {
-    display.setCursor(0, 30); display.print(F("WiFi not connected"));
-  } else {
-    display.setCursor(0, 30); display.print(apMode ? F("Mode: Hotspot (AP)") : F("Mode: WiFi station"));
-    if (apMode) { display.setCursor(0, 38); display.print(F("SSID: ")); display.print(AP_SSID); }
-    display.setCursor(0, 46); display.print(F("IP: ")); display.print(ipStr);
+  if (netInfoConfirmingWifiCfg) {
+    display.setCursor(0, 18); display.print(F("CONFIGURE WIFI?"));
+    display.setCursor(0, 30); display.print(F("Device will reboot to"));
+    display.setCursor(0, 38); display.print(F("open its own hotspot"));
+    display.setCursor(0, 46); display.print(F("so you can enter new"));
+    display.setCursor(0, 54); display.print(F("WiFi details."));
+    display.setCursor(0, 62); display.print(F("OK Yes   Back Cancel"));
+    return;
   }
+#endif
+
+  display.setCursor(0, 18); display.print(F("NETWORK INFO"));
+
+  char pg[8]; snprintf(pg, sizeof(pg), "%d/%d", netInfoPage + 1, NETINFO_PAGE_COUNT);
+  display.setCursor(104, 0); display.print(pg);   // small page indicator, top-right
+
+#ifdef ENABLE_WIFI
+  if (netInfoPage == 0) {
+    // Page 1: mode/status at a glance.
+    display.setCursor(0, 30);
+    if (wifiConnected && !apMode)   display.print(F("Mode: WiFi station"));
+    else if (offlineModeChosen)     display.print(F("Mode: Offline (AP)"));
+    else if (apMode)                display.print(F("Mode: Setup portal"));
+    else                             display.print(F("Mode: Disconnected"));
+
+    if (wifiConnected && !apMode) {
+      display.setCursor(0, 42); display.print(F("Connected to home"));
+      display.setCursor(0, 50); display.print(F("network."));
+    } else if (offlineModeChosen) {
+      display.setCursor(0, 42); display.print(F("AC control available"));
+      display.setCursor(0, 50); display.print(F("via this device's AP."));
+    } else if (apMode) {
+      display.setCursor(0, 42); display.print(F("Waiting for WiFi"));
+      display.setCursor(0, 50); display.print(F("setup - see page 2."));
+    } else {
+      display.setCursor(0, 42); display.print(F("Retrying in the"));
+      display.setCursor(0, 50); display.print(F("background."));
+    }
+  } else {
+    // Page 2: the actual connection details (IP / AP name) - given its own
+    // dedicated page so a longer IP address always has clear room, rather
+    // than being squeezed onto the same line as other status text.
+    // Content grid: y=30/38/46 (8px steps), always clearing the shared
+    // hint line at y=56 below with a full line of margin.
+    if (wifiConnected && !apMode) {
+      display.setCursor(0, 30); display.print(F("IP address:"));
+      display.setCursor(0, 42); display.print(ipStr);
+    } else if (offlineModeChosen || apMode) {
+      char l[24]; snprintf(l, sizeof(l), "WiFi: %s", AP_SSID);
+      display.setCursor(0, 30); display.print(l);
+      display.setCursor(0, 38); display.print(F("Browse:"));
+      display.setCursor(0, 46); display.print(ipStr.length() ? ipStr : String("192.168.4.1"));
+    } else {
+      display.setCursor(0, 30); display.print(F("No connection or"));
+      display.setCursor(0, 38); display.print(F("AP active right now."));
+    }
+  }
+
+  display.setCursor(0, 56); display.print(F("Up/Dn:page OK:cfg"));
 #else
   display.setCursor(0, 30); display.print(F("WiFi build disabled"));
 #endif
-  // Firmware version + build date/time - lets you confirm an OTA update
-  // actually took effect straight from the device, without needing Serial
-  // Monitor plugged in.
-  char fw[24];
-  snprintf(fw, sizeof(fw), "FW %s  %s", FW_VERSION, __DATE__);
-  display.setCursor(0, 54); display.print(fw);
   display.setCursor(0, 62); display.print(F("[Back] Menu"));
 }
 
@@ -1130,12 +1429,14 @@ void drawRegister() {
     // each page holds one focused idea rather than cramming several onto a
     // single 128x64 frame. Up/Down move between pages; OK starts the wizard
     // from whichever page you're on.
-    const uint8_t INTRO_PAGE_COUNT = 4;
+    const uint8_t INTRO_PAGE_COUNT = 6;
     struct IntroPage { const char* l1; const char* l2; const char* l3; };
     static const IntroPage introPages[INTRO_PAGE_COUNT] = {
       { "Clone your indoor",   "unit's remote so this",  "device can control it." },
       { "You will capture:",   "Power ON, Power OFF,",   "and each temp 17-30C." },
-      { "For each one, aim",   "the remote straight at", "the IR receiver lens." },
+      { "Next, 15 combos:",    "each AC mode with",      "all 3 fan speeds." },
+      { "AUTO, COOL, DRY,",    "HEAT, FAN - each with",  "LOW, MEDIUM, HIGH." },
+      { "For each combo, set", "the remote, aim at",     "the IR receiver lens." },
       { "Press OK, THEN press", "the button on your",    "remote right after." },
     };
     const IntroPage &p = introPages[regIntroPage];
@@ -1161,16 +1462,23 @@ void drawRegister() {
   }
 
   const char* lbl = regCapLabel(regStep);
-  uint8_t stepNum = (regStep == REG_CAP_ON) ? 1 : (regStep == REG_CAP_OFF) ? 2 : (3 + regTempIndex);
-  char hdr[20]; snprintf(hdr, sizeof(hdr), "REGISTER (%d/%d)", stepNum, 2 + TEMP_COUNT);
+  // 1-based capture number across the whole sequence:
+  // ON=1, OFF=2, temps=3..16, 15 mode+fan combos=17..31
+  // (17=AUTO LOW .. 19=AUTO HIGH, 20=COOL LOW .. 31=FAN HIGH).
+  uint8_t stepNum;
+  if      (regStep == REG_CAP_ON)   stepNum = 1;
+  else if (regStep == REG_CAP_OFF)  stepNum = 2;
+  else if (regStep == REG_CAP_TEMP) stepNum = 3 + regTempIndex;
+  else                              stepNum = 3 + TEMP_COUNT + regModeIndex * FAN_SPEED_COUNT + regFanIndex;
+  char hdr[20]; snprintf(hdr, sizeof(hdr), "REGISTER (%d/%d)", stepNum, (int)REG_TOTAL_STEPS);
   display.setCursor(0, 18); display.print(hdr);
   display.setCursor(0, 27); display.print(lbl);
 
   if (regPhase == REGP_INSTRUCT) {
-    display.setCursor(0, 38); display.print(F("Press that exact button"));
-    display.setCursor(0, 46); display.print(F("on the indoor unit's"));
-    display.setCursor(0, 54); display.print(F("remote, right after OK."));
-    display.setCursor(0, 62); display.print(F("OK Cap  R Skip  L Prev"));
+    display.setCursor(0, 38); display.print(F("Press the matching"));
+    display.setCursor(0, 46); display.print(F("button on the indoor"));
+    display.setCursor(0, 54); display.print(F("unit remote, then OK."));
+    display.setCursor(0, 62); display.print(F("OK Cap R Skip L Prev"));
   } else if (regPhase == REGP_LISTENING) {
     uint32_t elapsed = millis() - regListenStart;
     uint32_t remain  = (elapsed < IR_CAPTURE_TIMEOUT_MS) ? (IR_CAPTURE_TIMEOUT_MS - elapsed) : 0;
@@ -1270,6 +1578,17 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
 <!DOCTYPE html><html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Smart Climate AC</title>
+<!-- Home-screen app appearance (iOS Safari honors these directly; Android
+     Chrome uses the theme-color and, on HTTPS, a manifest - this ESP32
+     serves plain HTTP so the automatic one-tap install banner Chrome shows
+     for true PWAs isn't available here, but these tags still improve how
+     the page looks/behaves once manually added via the browser's own
+     "Add to Home Screen" action on both platforms. -->
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Smart AC">
+<meta name="theme-color" content="#0f1419">
+<link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%230f1419'/%3E%3Ctext x='50' y='64' font-size='54' text-anchor='middle' fill='%232dd4bf'%3E%E2%9D%84%3C/text%3E%3C/svg%3E">
 <style>
   :root{--bg:#0f1419;--card:#1b2430;--acc:#2dd4bf;--txt:#e6edf3;--mut:#8b98a5;}
   *{box-sizing:border-box;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;}
@@ -1292,7 +1611,16 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
   .sc-dt{flex:1;margin-left:10px;padding:7px;border-radius:8px;border:1px solid #374151;background:#0f1419;color:var(--txt);font-size:13px;}
   .sc-flex{display:flex;gap:8px;}
   .sc-foot{font-size:11px;color:var(--mut);text-align:center;margin-top:12px;}
+  .sc-a2hs{background:var(--acc);color:#0f1419;border-radius:12px;padding:12px 14px;margin-bottom:12px;font-size:13px;line-height:1.4;position:relative;display:none;}
+  .sc-a2hs b{display:block;margin-bottom:3px;font-size:14px;}
+  .sc-a2hs button{position:absolute;top:8px;right:10px;background:none;border:0;color:#0f1419;font-size:18px;line-height:1;cursor:pointer;opacity:.6;}
 </style></head><body>
+<div class="sc-a2hs" id="sc-a2hs">
+  <button onclick="a2hsDismiss()" aria-label="Dismiss">&times;</button>
+  <b>Skip typing this address next time</b>
+  <span id="sc-a2hs-text">Add this page to your home screen for one-tap access.</span>
+</div>
+
 <div class="sc-h1">&#10052; Smart Climate AC</div>
 
 <div class="sc-card">
@@ -1344,6 +1672,40 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
 <script>
 let editing=false;
 function $(id){return document.getElementById(id);}
+
+// Add-to-home-screen banner: no auto-install prompt is possible here (this
+// page is served over plain HTTP by the ESP32 itself, and Chrome's
+// automatic PWA install banner requires HTTPS) - so instead this shows a
+// one-time, dismissible, platform-aware nudge with the manual steps. It
+// hides itself immediately and permanently once the page detects it's
+// already being run FROM the home screen (standalone mode), and also stays
+// hidden after the user dismisses it once, via localStorage.
+(function a2hsInit(){
+  try{
+    const standalone = window.navigator.standalone === true ||
+                        window.matchMedia('(display-mode: standalone)').matches;
+    if (standalone) return;   // already added and launched from home screen - nothing to suggest
+    if (localStorage.getItem('sc-a2hs-dismissed') === '1') return;
+
+    const ua = navigator.userAgent || '';
+    const isIOS = /iPad|iPhone|iPod/.test(ua) && !window.MSStream;
+    const isAndroid = /Android/.test(ua);
+
+    const textEl = $('sc-a2hs-text');
+    if (isIOS) {
+      textEl.textContent = 'Tap the Share icon below, then "Add to Home Screen".';
+    } else if (isAndroid) {
+      textEl.textContent = 'Tap the \u22ee menu above, then "Add to Home screen".';
+    } else {
+      textEl.textContent = 'Bookmark this page for quick access next time.';
+    }
+    $('sc-a2hs').style.display = 'block';
+  }catch(e){ /* localStorage/matchMedia unsupported - just skip the banner, not worth breaking the page over */ }
+})();
+function a2hsDismiss(){
+  $('sc-a2hs').style.display = 'none';
+  try{ localStorage.setItem('sc-a2hs-dismissed', '1'); }catch(e){}
+}
 function scBadge(s){
   const b=$('sc-badge');
   if(s.emergency){b.textContent='EMERGENCY';b.style.background='#7f1d1d';b.style.color='#fff';}
@@ -1397,7 +1759,7 @@ void handleRoot() { server.send_P(200, "text/html", PAGE_HTML); }
 
 void handleStatus() {
   DateTime now = rtc.now();
-  char buf[512], evstr[24];
+  char buf[640], evstr[24];
   uint8_t h12 = now.hour() % 12; if (h12 == 0) h12 = 12;
   const char* ampm = (now.hour() < 12) ? "AM" : "PM";
   uint8_t evH12 = otEvent.hour % 12; if (evH12 == 0) evH12 = 12;
@@ -1407,11 +1769,11 @@ void handleStatus() {
   else                 snprintf(evstr, sizeof(evstr), "none");
   snprintf(buf, sizeof(buf),
     "{\"time\":\"%02d:%02d:%02d %s\",\"date\":\"%02d/%02d/%04d\",\"temp\":%.1f,\"hum\":%.1f,\"valid\":%s,"
-    "\"acOn\":%s,\"setTemp\":%d,\"targetTemp\":%d,\"sh\":%d,\"sm\":%d,\"eh\":%d,\"em\":%d,\"schedEn\":%s,"
+    "\"acOn\":%s,\"setTemp\":%d,\"acMode\":\"%s\",\"fanSpeed\":\"%s\",\"targetTemp\":%d,\"sh\":%d,\"sm\":%d,\"eh\":%d,\"em\":%d,\"schedEn\":%s,"
     "\"manual\":%s,\"emergency\":%s,\"evEn\":%s,\"evStr\":\"%s\",\"evTemp\":%d,\"evOff\":%d,\"evFired\":%s}",
     h12, now.minute(), now.second(), ampm, now.day(), now.month(), now.year(),
     roomTempC, roomHum, dhtValid ? "true" : "false",
-    acOn ? "true" : "false", acSetTemp, sched.targetC,
+    acOn ? "true" : "false", acSetTemp, acModeName(acMode), fanSpeedName(fanSpeed), sched.targetC,
     sched.startH, sched.startM, sched.endH, sched.endM, sched.enabled ? "true" : "false",
     manualOverride ? "true" : "false", emergencyActive ? "true" : "false",
     otEvent.enabled ? "true" : "false", evstr, otEvent.targetC,
@@ -1472,12 +1834,99 @@ void syncTimeNTP() {
   }
 #endif
 }
+// Set by WiFiManager's save-config callback below, so we can tell "the
+// portal closed because the Exit/offline button was pressed" apart from
+// "the portal closed because new WiFi credentials were entered and saved" -
+// both return through the same wm.autoConnect()/startConfigPortal() call,
+// but they need different OLED messages afterward.
+bool wmCredentialsWereSaved = false;
+void onWifiManagerSave() { wmCredentialsWereSaved = true; }
+
 void setupWiFi() {
   WiFiManager wm;
-  wm.setConfigPortalTimeout(WIFI_PORTAL_TIMEOUT_S);   // don't hang setup() forever if nobody's there to configure it
-  bool ok = wm.autoConnect(AP_SSID, AP_PASS);
+  // BUG FIX: setConfigPortalTimeout() only bounds how long the fallback
+  // config-portal/AP phase stays open - it does NOT bound the FIRST thing
+  // autoConnect() does, which is attempting to connect to the saved SSID
+  // (if one exists). If that saved network is out of range or temporarily
+  // down, WiFiManager's underlying waitForConnectResult() can block for a
+  // long time with no timeout of its own, meaning autoConnect() itself
+  // never returns and setup() never gets past "Starting WiFi..." - the
+  // portal-open fallback (and its own timeout) never even gets reached.
+  // setConnectTimeout() bounds THAT initial station-connect attempt
+  // specifically, so a saved-but-unreachable network now fails fast and
+  // falls through to the portal/offline-mode path instead of hanging
+  // forever. Confirmed against WiFiManager's own documented guidance for
+  // exactly this symptom ("if trying to connect ends up in an endless
+  // loop, try setConnectTimeout()").
+  wm.setConnectTimeout(15);   // give up on the saved network after 15s if it's unreachable
+
+  // "Configure Home WiFi?" from the Network Info menu sets this NVS flag
+  // and reboots specifically so the portal force-opens here even though
+  // valid saved credentials already exist - startConfigPortal() does that
+  // without erasing them, unlike autoConnect() which only opens the portal
+  // on a failed connection attempt.
+  bool forcePortal = consumeWifiConfigRequest();
+
+  // BUG FIX: the short 30s WIFI_PORTAL_TIMEOUT_S is meant for the ordinary
+  // "boot with no WiFi around, nobody asked for setup" case - fail fast
+  // into offline mode. But it was ALSO applying to the deliberate,
+  // on-demand "Configure Home WiFi?" request, where someone is standing
+  // right there wanting to actually type in credentials. 30 seconds isn't
+  // enough time to notice the AP, connect to it, and fill in a form - the
+  // portal was timing out into "offline mode" before the user could finish,
+  // which looked exactly like the WiFi-config screen never appeared at
+  // all. A forced request now gets a much longer, deliberately generous
+  // window instead, since the user explicitly asked for this and is
+  // actively present for it - unlike the passive boot-time case.
+  const uint16_t FORCED_PORTAL_TIMEOUT_S = 300;   // 5 minutes - plenty of time to actively configure
+  wm.setConfigPortalTimeout(forcePortal ? FORCED_PORTAL_TIMEOUT_S : WIFI_PORTAL_TIMEOUT_S);
+
+  wm.setSaveConfigCallback(onWifiManagerSave);
+  wmCredentialsWereSaved = false;
+
+  // A short paragraph injected into the portal's main page, right above its
+  // built-in "Exit" button, so the offline-mode choice is explained in
+  // context rather than being an unlabeled button someone has to guess at.
+  // WiFiManager's Exit button itself is what makes wm.autoConnect()/
+  // startConfigPortal() return false below when pressed - no custom HTML
+  // form or extra web route is needed for the actual offline-mode behavior.
+  WiFiManagerParameter offlineModeNote(
+    "<p>Don't want to configure WiFi right now? Press <b>Exit</b> below to "
+    "run this device in Offline Mode - you can still control the AC using "
+    "this device's own WiFi hotspot or the physical buttons.</p>");
+  wm.addParameter(&offlineModeNote);
+
+  // BUG FIX: startConfigPortal()/autoConnect() are BLOCKING calls - they
+  // don't return until the portal closes one way or another. The
+  // "connect to SmartClimate to configure" instruction previously only
+  // got drawn AFTER this call returned, meaning it was never actually on
+  // screen while the portal was open and waiting - exactly the moment a
+  // user needs to see it. Show it right before the blocking call instead.
+  if (forcePortal) {
+    // Deliberate request via "Configure Home WiFi?" - the user is
+    // actively present for this, so give a specific, complete instruction
+    // rather than the more generic boot-time message.
+    display.clearDisplay(); display.setCursor(0, 0);
+    display.println(F("WIFI CONFIG MODE"));
+    display.println();
+    display.print(F("Connect phone/PC to:"));
+    display.println(); display.print(F("  ")); display.println(AP_SSID);
+    display.println();
+    display.println(F("Then browse to:"));
+    display.println(F("192.168.4.1"));
+    display.display();
+  } else {
+    display.clearDisplay(); display.setCursor(0, 0);
+    display.println(F("Starting WiFi..."));
+    display.display();
+  }
+
+  bool ok = forcePortal ? wm.startConfigPortal(AP_SSID, AP_PASS)
+                        : wm.autoConnect(AP_SSID, AP_PASS);
+
   if (ok) {
-    wifiConnected = true; apMode = false; ipStr = WiFi.localIP().toString();
+    wifiConnected = true; apMode = false; offlineModeChosen = false; ipStr = WiFi.localIP().toString();
+    if (wmCredentialsWereSaved) Serial.println(F("[WiFi] New credentials saved and connected."));
 
     // Some routers/ISPs hand out DNS that fails to resolve api.github.com
     // reliably (seen as "DNS Failed for api.github.com" during OTA). Force
@@ -1505,11 +1954,36 @@ void setupWiFi() {
 
     syncTimeNTP();
   } else {
-    // Portal timed out with no one configuring it. Don't block boot forever -
-    // proceed offline; the daily schedule/emergency logic all work without
-    // WiFi anyway. loop() will keep retrying WiFi in the background.
-    wifiConnected = false; apMode = false; ipStr = "";
-    Serial.println(F("WiFiManager: no connection yet - continuing offline, will retry."));
+    wifiConnected = false; ipStr = "";
+    // BUG FIX: the previous version assumed WiFiManager always leaves its
+    // own AP running after the portal closes without a connection, and
+    // just checked WiFi.getMode() to confirm it. That assumption was
+    // wrong in practice - WiFiManager's AP-teardown behavior on
+    // portal-close is inconsistent across versions/exit paths (confirmed
+    // against WiFiManager's own GitHub issue tracker), and the real
+    // symptom was: after choosing Offline Mode, NO AP was actually left
+    // running, so the "offline webpage" the OLED promised was
+    // unreachable - nothing was actually broadcasting.
+    //
+    // Fix: don't gamble on WiFiManager's internal cleanup. Explicitly
+    // start OUR OWN AP here, deliberately, for offline mode - this also
+    // better separates concerns: WiFiManager's AP is for ITS OWN
+    // config-portal page, not for serving our actual dashboard
+    // (startWebServer()'s PAGE_HTML). Reusing it for both was fragile by
+    // design, which is exactly what you ran into.
+    WiFi.mode(WIFI_AP);
+    bool apStarted = WiFi.softAP(AP_SSID, AP_PASS);
+    if (apStarted) {
+      apMode = true;
+      offlineModeChosen = true;
+      ipStr = WiFi.softAPIP().toString();   // normally 192.168.4.1, but read the real value rather than assume
+      Serial.print(F("[WiFi] Offline mode: own AP started at "));
+      Serial.println(ipStr);
+    } else {
+      apMode = false;
+      offlineModeChosen = false;
+      Serial.println(F("[WiFi] Offline mode AP failed to start - no connection and no AP. Will keep retrying in the background."));
+    }
   }
 }
 void startWebServer() {
@@ -1581,6 +2055,40 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
       int tgt = constrain((int)doc["temp"], TEMP_MIN, TEMP_MAX);
       if (!acOn) acPowerOn((uint8_t)tgt); else applyACTemp((uint8_t)tgt);
     }
+    // AC mode / fan speed (v1.3+ contract unchanged): canonical payloads are
+    // {"acMode":"cool"} (auto|cool|dry|heat|fan) and {"fanSpeed":"medium"}
+    // (low|medium|high), case-insensitive. "ac_mode"/"mode" and
+    // "fan_speed"/"fan" are accepted as key aliases for resilience. NOTE:
+    // the status field "mode" is still the scheduler source
+    // (manual/schedule/emergency) - separate concept; the AC mode lives in
+    // "acMode". If both keys arrive in one message, the state is updated
+    // first and a single IR frame is sent for the resulting mode+fan combo.
+    bool hasModeKey = doc.containsKey("acMode") || doc.containsKey("ac_mode") || doc.containsKey("mode");
+    bool hasFanKey  = doc.containsKey("fanSpeed") || doc.containsKey("fan_speed") || doc.containsKey("fan");
+    if (hasModeKey || hasFanKey) {
+      uint8_t nextMode = acMode;
+      uint8_t nextFan  = fanSpeed;
+      bool anyValid = false;
+      if (hasModeKey) {
+        const char* mstr = doc.containsKey("acMode") ? (doc["acMode"] | "") :
+                           doc.containsKey("ac_mode") ? (doc["ac_mode"] | "") : (doc["mode"] | "");
+        int8_t m = parseAcMode(mstr);
+        if (m >= 0) { nextMode = (uint8_t)m; anyValid = true; }
+        else        { Serial.print(F("[MQTT] Unknown acMode: ")); Serial.println(mstr); }
+      }
+      if (hasFanKey) {
+        const char* fstr = doc.containsKey("fanSpeed") ? (doc["fanSpeed"] | "") :
+                           doc.containsKey("fan_speed") ? (doc["fan_speed"] | "") : (doc["fan"] | "");
+        int8_t f = parseFanSpeed(fstr);
+        if (f >= 0) { nextFan = (uint8_t)f; anyValid = true; }
+        else        { Serial.print(F("[MQTT] Unknown fanSpeed: ")); Serial.println(fstr); }
+      }
+      if (anyValid) {
+        applyModeFan(nextMode, nextFan);
+        Serial.print(F("[MQTT] AC mode/fan -> "));
+        Serial.print(acModeName(acMode)); Serial.print('/'); Serial.println(fanSpeedName(fanSpeed));
+      }
+    }
   }
   else if (t == MQTT_TOPIC_SCHED) {
     if (doc.containsKey("sh"))  sched.startH  = constrain((int)doc["sh"],  0, 23);
@@ -1629,9 +2137,11 @@ void publishMqttStatus() {
   StaticJsonDocument<256> doc;
   doc["temp"]    = dhtValid ? roomTempC : -1.0;
   doc["hum"]     = dhtValid ? roomHum   : -1.0;
-  doc["acOn"]    = acOn;
-  doc["setTemp"] = acSetTemp;
-  doc["mode"]    = emergencyActive ? "emergency" : (manualOverride ? "manual" : (sched.enabled ? "schedule" : "schedule_off"));
+  doc["acOn"]     = acOn;
+  doc["setTemp"]  = acSetTemp;
+  doc["acMode"]   = acModeName(acMode);       // auto | cool | dry | heat | fan
+  doc["fanSpeed"] = fanSpeedName(fanSpeed);   // low | medium | high
+  doc["mode"]     = emergencyActive ? "emergency" : (manualOverride ? "manual" : (sched.enabled ? "schedule" : "schedule_off"));
   char buf[256];
   size_t n = serializeJson(doc, buf, sizeof(buf));
   mqttClient.publish(MQTT_TOPIC_STATUS, buf, n);
@@ -2029,8 +2539,7 @@ void setup() {
   }
 
 #ifdef ENABLE_WIFI
-  display.clearDisplay(); display.setCursor(0,0); display.println(F("Starting WiFi...")); display.display();
-  setupWiFi(); startWebServer();
+  setupWiFi(); startWebServer();   // setupWiFi() draws its own status screen internally, before its blocking portal/connect call
   mqttClient.setServer(MQTT_HOST, MQTT_PORT);
   mqttClient.setCallback(mqttCallback);
   #ifdef ENABLE_OTA
@@ -2038,10 +2547,30 @@ void setup() {
   otaMqttClient.setCallback(otaMqttCallback);
   #endif
   display.clearDisplay(); display.setCursor(0,0);
-  display.println(apMode ? F("Hotspot (connect to)") : F("WiFi connected"));
-  if (apMode) { display.print(F("SSID: ")); display.println(AP_SSID); }
-  display.println(); display.println(F("Open in browser:"));
-  display.print(F("http://")); display.println(ipStr);
+  if (wifiConnected && !apMode) {
+    display.println(F("WiFi connected"));
+    display.println(); display.println(F("Open in browser:"));
+    display.println(ipStr);   // no "http://" prefix - a longer DHCP-assigned
+                               // IP plus the prefix can exceed the OLED's
+                               // ~21-char width; the bare IP is unambiguous
+  } else if (offlineModeChosen) {
+    display.println(F("OFFLINE MODE"));
+    display.println();
+    display.println(F("Control AC by phone:"));
+    display.print(F("WiFi: ")); display.println(AP_SSID);
+    display.println(F("Then: 192.168.4.1"));
+  } else if (apMode) {
+    display.println(F("CONFIGURE WIFI:"));
+    display.print(F("WiFi: ")); display.println(AP_SSID);
+    display.println(F("for WiFi config"));
+    display.println(F("or: 192.168.4.1"));
+  } else {
+    display.println(F("WiFi not connected"));
+    display.println(F("Continuing offline."));
+  }
+  char fwSplash[24];
+  snprintf(fwSplash, sizeof(fwSplash), "FW %s  %s", FW_VERSION, __DATE__);
+  display.setCursor(0, 56); display.print(fwSplash);
   display.display(); delay(4000);
 #endif
 
